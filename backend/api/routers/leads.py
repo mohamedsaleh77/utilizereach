@@ -300,7 +300,6 @@ async def get_leads(
         # the total (matches the de-duplicated list above).
         sent_total = 0
         if not segment and (not status or status == 'sent'):
-            from database.pg import execute_sql
             base = (
                 "SELECT COUNT(*) AS n FROM ("
                 "SELECT DISTINCT lower(recipient_email) AS e FROM sent_emails s "
