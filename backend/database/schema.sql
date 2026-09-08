@@ -995,3 +995,15 @@ CREATE INDEX IF NOT EXISTS idx_sent_emails_variant ON sent_emails(campaign_id, v
 
 -- Follow-up sequence steps per campaign: [{after_days, subject, body}, ...]
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS followups JSONB DEFAULT '[]'::jsonb;
+
+
+-- Cohort follow-ups are queued with their own copy, so a queued row is
+-- self-contained and the sender needs no extra lookup. thread/in_reply_to let
+-- a follow-up be delivered inside the original conversation instead of as a
+-- fresh cold email.
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS subject TEXT;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS body_html TEXT;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS variant TEXT;
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS gmail_thread_id VARCHAR(255);
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS in_reply_to VARCHAR(255);
+ALTER TABLE email_queue ADD COLUMN IF NOT EXISTS cohort VARCHAR(30);
