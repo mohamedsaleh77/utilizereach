@@ -51,6 +51,14 @@ celery_app.conf.update(
             'schedule': crontab(hour=10, minute=0),  # 10:00 AM Malaysia time
             'options': {'expires': 3600}  # Task expires after 1 hour if not picked up
         },
+        # Drain due follow-ups hourly during working hours. Frequent but small:
+        # the task self-limits to each campaign's daily cap, so the wave paces
+        # out across the day instead of firing as one burst.
+        'drain-followup-queue-hourly': {
+            'task': 'celery_app.tasks.send_queued_followups',
+            'schedule': crontab(hour='9-18', minute=15),
+            'options': {'expires': 1800}
+        },
     },
     beat_scheduler='celery.beat:PersistentScheduler',
     beat_schedule_filename='celerybeat-schedule',

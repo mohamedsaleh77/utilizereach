@@ -5,6 +5,7 @@ Background tasks for lead scraping
 """
 
 import os
+import re
 import sys
 from datetime import datetime
 from typing import Dict, Any
@@ -555,6 +556,226 @@ REQUIREMENTS:
         }).eq('id', config['id']).execute()
 
         raise
+
+
+@celery_app.task(bind=True, name="celery_app.tasks.send_queued_followups")
+def send_queued_followups(self) -> Dict[str, Any]:
+    """
+    Drain due rows from email_queue.
+
+    Follow-ups are queued days in advance, so every guardrail is re-checked
+    HERE at send time — the recipient may have replied, bounced or
+    unsubscribed since the row was created. Queue-time checks are not enough.
+    """
+    import uuid
+    from pathlib import Path
+    from datetime import timezone
+    from integrations.gmail_client import GmailClient
+    from database.client import get_supabase_admin_client
+    from database.pg import execute_sql
+
+    supabase = get_supabase_admin_client()
+    stats = {'sent': 0, 'skipped': 0, 'failed': 0, 'reasons': {}}
+
+    def _bump(reason: str):
+        stats['reasons'][reason] = stats['reasons'].get(reason, 0) + 1
+
+    try:
+        due = execute_sql(
+            "SELECT q.*, c.name AS campaign_name, c.daily_cap "
+            "FROM email_queue q "
+            "LEFT JOIN campaigns c ON c.id = q.campaign_id "
+            "WHERE q.status = 'pending' AND q.scheduled_for <= now() "
+            "ORDER BY q.priority DESC, q.scheduled_for ASC "
+            "LIMIT 200"
+        ) or []
+
+        if not due:
+            return {'status': 'success', 'sent': 0, 'reason': 'Nothing due'}
+
+        print(f"[Followups] {len(due)} rows due")
+
+        # Resolve credentials from whichever source is configured. In Docker
+        # .gmail_tokens is bind-mounted as a DIRECTORY, so `.exists()` is true
+        # while `open()` raises IsADirectoryError — check is_file(), and fall
+        # back to a file inside it, then env vars, then email_accounts.
+        tokens: Dict[str, str] = {}
+        tokens_path = Path(__file__).parent.parent / '.gmail_tokens'
+
+        def _parse(p: Path):
+            out = {}
+            for line in p.read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    k, v = line.split('=', 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+        if tokens_path.is_file():
+            tokens = _parse(tokens_path)
+        elif tokens_path.is_dir():
+            for child in sorted(tokens_path.iterdir()):
+                if child.is_file():
+                    tokens = _parse(child)
+                    if tokens.get('GMAIL_REFRESH_TOKEN'):
+                        break
+
+        if not tokens.get('GMAIL_REFRESH_TOKEN'):
+            tokens = {
+                'GMAIL_EMAIL': os.getenv('GMAIL_EMAIL', ''),
+                'GMAIL_REFRESH_TOKEN': os.getenv('GMAIL_REFRESH_TOKEN', ''),
+                'GMAIL_ACCESS_TOKEN': os.getenv('GMAIL_ACCESS_TOKEN', ''),
+            }
+
+        if not tokens.get('GMAIL_REFRESH_TOKEN'):
+            acct = execute_sql(
+                "SELECT email, refresh_token, access_token FROM email_accounts "
+                "WHERE COALESCE(is_active, true) "
+                "  AND COALESCE(status, 'active') = 'active' "
+                "  AND refresh_token IS NOT NULL LIMIT 1"
+            )
+            if acct:
+                tokens = {
+                    'GMAIL_EMAIL': acct[0]['email'],
+                    'GMAIL_REFRESH_TOKEN': acct[0]['refresh_token'],
+                    'GMAIL_ACCESS_TOKEN': acct[0].get('access_token') or '',
+                }
+
+        if not tokens.get('GMAIL_REFRESH_TOKEN'):
+            # No credentials anywhere. Leave every row pending and untouched —
+            # a config gap must not burn retries or mark anything failed.
+            return {'status': 'skipped', 'sent': 0, 'due': len(due),
+                    'reason': 'No Gmail credentials configured — queue left intact'}
+
+        gmail_client = GmailClient(
+            email=tokens.get('GMAIL_EMAIL'),
+            refresh_token=tokens.get('GMAIL_REFRESH_TOKEN'),
+            access_token=tokens.get('GMAIL_ACCESS_TOKEN'),
+        )
+        backend_url = os.getenv('BACKEND_URL', 'http://localhost:8000')
+
+        # Respect each campaign's daily cap across this run. Resolved lazily
+        # per campaign — the batch can span several campaigns.
+        sent_today: Dict[str, int] = {}
+
+        def _sent_today(cid: str) -> int:
+            if cid not in sent_today:
+                n = execute_sql(
+                    "SELECT count(*) AS n FROM sent_emails "
+                    "WHERE campaign_id = %s AND sent_at >= date_trunc('day', now())",
+                    [cid],
+                )
+                sent_today[cid] = (n[0]['n'] if n else 0) or 0
+            return sent_today[cid]
+
+        for row in due:
+            qid = row['id']
+            to_email = row['recipient_email']
+            cid = row.get('campaign_id')
+            cap = max(1, (row.get('daily_cap') or 20))
+
+            # ---- send-time guardrails -------------------------------------
+            if cid and _sent_today(cid) >= cap:
+                _bump('daily_cap_reached')
+                stats['skipped'] += 1
+                continue   # stays pending, goes out tomorrow
+
+            blocked = execute_sql(
+                "SELECT "
+                "  EXISTS (SELECT 1 FROM sent_emails s WHERE s.campaign_id = %s "
+                "          AND lower(s.recipient_email) = lower(%s) "
+                "          AND s.replied_at IS NOT NULL) AS replied, "
+                "  EXISTS (SELECT 1 FROM email_unsubscribes u "
+                "          WHERE lower(u.email) = lower(%s)) AS unsubscribed, "
+                "  EXISTS (SELECT 1 FROM email_exclusions x "
+                "          WHERE lower(x.email) = lower(%s)) AS excluded, "
+                "  EXISTS (SELECT 1 FROM email_bounces b "
+                "          JOIN sent_emails s2 ON s2.id = b.sent_email_id "
+                "          WHERE lower(s2.recipient_email) = lower(%s)) AS bounced",
+                [cid, to_email, to_email, to_email, to_email],
+            )
+            b = blocked[0] if blocked else {}
+            reason = next((k for k in ('replied', 'unsubscribed', 'excluded', 'bounced')
+                           if b.get(k)), None)
+            if reason:
+                supabase.table('email_queue').update({
+                    'status': 'skipped',
+                    'error_message': f'Skipped at send time: {reason}',
+                }).eq('id', qid).execute()
+                _bump(reason)
+                stats['skipped'] += 1
+                continue
+
+            # ---- send -----------------------------------------------------
+            try:
+                tracking_token = str(uuid.uuid4())
+                body_html = row.get('body_html') or ''
+                parent_msg_id = None
+                if row.get('in_reply_to'):
+                    p = execute_sql(
+                        "SELECT gmail_message_id FROM sent_emails WHERE id = %s",
+                        [row['in_reply_to']],
+                    )
+                    parent_msg_id = (p[0]['gmail_message_id'] if p else None)
+
+                result = gmail_client.send_email(
+                    to_email=to_email,
+                    to_name=row.get('recipient_name'),
+                    subject=row.get('subject') or '',
+                    body_html=body_html,
+                    body_text=re.sub(r'<[^>]+>', ' ', body_html),
+                    tracking_token=tracking_token,
+                    backend_url=backend_url,
+                    save_to_db=False,          # written below with lead_id + variant
+                    thread_id=row.get('gmail_thread_id'),
+                    in_reply_to_message_id=parent_msg_id,
+                )
+                if not result.get('success'):
+                    raise ValueError(result.get('error', 'Gmail send failed'))
+
+                sent = supabase.table('sent_emails').insert({
+                    'campaign_id': cid,
+                    'lead_id': row.get('lead_id'),
+                    'recipient_email': to_email,
+                    'recipient_name': row.get('recipient_name'),
+                    'subject': row.get('subject'),
+                    'body_html': body_html,
+                    'tracking_token': tracking_token,
+                    'gmail_message_id': result.get('gmail_message_id'),
+                    'gmail_thread_id': result.get('gmail_thread_id'),
+                    'variant': row.get('variant') or 'F1',
+                    'status': 'sent',
+                    'sent_at': datetime.now(timezone.utc).isoformat(),
+                }).execute()
+
+                supabase.table('email_queue').update({
+                    'status': 'sent',
+                    'sent_at': datetime.now(timezone.utc).isoformat(),
+                    'sent_email_id': sent.data[0]['id'] if sent.data else None,
+                }).eq('id', qid).execute()
+
+                if cid:
+                    sent_today[cid] = sent_today.get(cid, 0) + 1
+                stats['sent'] += 1
+
+            except Exception as send_err:
+                retry = (row.get('retry_count') or 0) + 1
+                max_retries = row.get('max_retries') or 3
+                supabase.table('email_queue').update({
+                    'status': 'pending' if retry < max_retries else 'failed',
+                    'retry_count': retry,
+                    'last_retry_at': datetime.now(timezone.utc).isoformat(),
+                    'error_message': str(send_err)[:500],
+                }).eq('id', qid).execute()
+                stats['failed'] += 1
+                print(f"[Followups] {to_email} failed ({retry}/{max_retries}): {send_err}")
+
+        print(f"[Followups] done: {stats}")
+        return {'status': 'success', **stats}
+
+    except Exception as e:
+        print(f"[Followups] Fatal: {e}")
+        return {'status': 'failed', 'error': str(e), **stats}
 
 
 @celery_app.task(bind=True, name="send_single_email_task")

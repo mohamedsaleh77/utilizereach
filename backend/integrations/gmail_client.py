@@ -78,7 +78,9 @@ class GmailClient:
         recipient_id: Optional[str] = None,
         from_email: Optional[str] = None,
         from_name: Optional[str] = None,
-        bcc: Optional[str] = None
+        bcc: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        in_reply_to_message_id: Optional[str] = None
     ) -> Dict:
         """
         Send an email with tracking
@@ -112,6 +114,13 @@ class GmailClient:
                 message['Bcc'] = bcc
             message['Subject'] = subject
 
+            # Threading: a follow-up should land inside the original conversation
+            # rather than as a fresh cold email. Gmail needs BOTH the RFC headers
+            # (so clients thread it) and threadId on the send call (so Gmail does).
+            if in_reply_to_message_id:
+                message['In-Reply-To'] = in_reply_to_message_id
+                message['References'] = in_reply_to_message_id
+
             # Add tracking pixel to HTML body
             tracking_pixel = f'<img src="{backend_url}/track/open/{tracking_token}" width="1" height="1" style="display:none" />'
             tracked_html = body_html + tracking_pixel
@@ -129,9 +138,12 @@ class GmailClient:
             raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode('utf-8')
 
             # Send via Gmail API
+            send_body = {'raw': raw_message}
+            if thread_id:
+                send_body['threadId'] = thread_id
             result = self.service.users().messages().send(
                 userId='me',
-                body={'raw': raw_message}
+                body=send_body
             ).execute()
 
             # Save to database if requested
